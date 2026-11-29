@@ -1447,10 +1447,12 @@ firebase/app/dist/esm/index.esm.js:
   const uid = () => hex(5);
   const pad = (n, w = 2) => String(n).padStart(w, '0');
   const isoDate = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const nowIso = () => { const d = new Date(); return `${isoDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
-  const today = () => isoDate(new Date());
+  let clockOverride = null;
+  const clock = () => clockOverride ? new Date(clockOverride) : new Date();
+  const nowIso = () => { const d = clock(); return `${isoDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+  const today = () => isoDate(clock());
   const thisMonth = () => today().slice(0, 7);
-  const daysAgo = n => { const d = new Date(); d.setDate(d.getDate() - n); return isoDate(d); };
+  const daysAgo = n => { const d = clock(); d.setDate(d.getDate() - n); return isoDate(d); };
   const parseDate = s => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ''); if (!m) return null; return new Date(+m[1], +m[2] - 1, +m[3]); };
   const daysInMonth = (y, m) => new Date(y, m, 0).getDate();
   const num = (v, d = 0) => { const x = parseFloat(v); return Number.isFinite(x) ? x : d; };
@@ -1543,16 +1545,63 @@ firebase/app/dist/esm/index.esm.js:
     for (const k of CHUNKED) d[k] = (parts[k] || []).sort((a, b) => a[0] < b[0] ? -1 : 1).reduce((acc, [, str]) => acc.concat(JSON.parse(str)), []);
     return d;
   }
-  function sync() { if (dirty) { db = fromChunks(chunks); fixShape(db); dirty = false; } }
+  /* ---------- وضع عدم الاتصال: العمليات تُحفظ على الجهاز وتُرفع عند عودة الإنترنت */
+  const OFFLINE_OK = new Set(['sell', 'produce', 'addWaste', 'addExpense', 'addPurchase', 'saveOrder', 'setOrderStatus', 'adjustDisplay', 'adjustMaterial', 'cashMove']);
+  const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (_) { return d; } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) { } };
+  let pending = lsGet('mk_queue', []), failed = lsGet('mk_failed', []), flushing = false, startedOffline = false;
+  const localSessions = lsGet('mk_lsess', {});
+  const saveQueue = () => { lsSet('mk_queue', pending); (listeners.queue || []).forEach(f => { try { f(pending.length); } catch (_) { } }); };
+  function runOp(op) {   // تنفيذ عملية معلقة بوقتها الأصلي
+    const A = ACTIONS[op.name], u = db.users.find(x => x.id === op.uid && x.active !== false);
+    if (!A || !u) throw new ApiError('المستخدم أو العملية غير موجودة');
+    clockOverride = op.at;
+    try { return A.fn(u, clone(op.body)) || {}; } finally { clockOverride = null; }
+  }
+  function sync() {
+    if (!dirty) return;
+    db = fromChunks(chunks); fixShape(db); dirty = false;
+    if (!flushing) for (const op of pending) { try { runOp(op); } catch (_) { } }   // عرض العمليات التي لم تُرفع بعد
+    pendingEvents.length = 0;
+  }
+  async function flush() {
+    if (flushing || !pending.length || !online) return;
+    flushing = true; dirty = true; let done = 0;
+    try {
+      while (pending.length && online) {
+        const op = pending[0];
+        try { await mutate(async () => runOp(op)); done++; }
+        catch (e) {
+          if (e instanceof ApiError && e.code === 503) break;   // انقطع الاتصال مجدداً: نكمل لاحقاً
+          failed.push({ at: op.at, name: op.name, body: op.body, user: (db.users.find(x => x.id === op.uid) || {}).name || '', error: e.message });
+          lsSet('mk_failed', failed.slice(-100));
+          (listeners.failed || []).forEach(f => { try { f(e.message); } catch (_) { } });
+        }
+        pending.shift(); saveQueue();
+      }
+    } finally { flushing = false; dirty = true; pendingEvents.length = 0; }
+    if (done) (listeners.flushed || []).forEach(f => { try { f(done); } catch (_) { } });
+    touched();
+  }
+
+  /* ---------- نسخة محلية من البيانات لفتح التطبيق بدون إنترنت */
+  const IDB = {
+    db: null,
+    open() { return new Promise((res, rej) => { if (!window.indexedDB) return rej(new Error('no idb')); const r = indexedDB.open('mrkaram-cache', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => { this.db = r.result; res(); }; r.onerror = () => rej(r.error); }); },
+    get(k) { return new Promise(res => { try { const q = this.db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); } catch (_) { res(undefined); } }); },
+    set(k, v) { return new Promise(res => { try { const t = this.db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(); t.onerror = () => res(); } catch (_) { res(); } }); },
+  };
+  let cacheT = null;
+  const saveCache = () => { clearTimeout(cacheT); cacheT = setTimeout(() => { if (IDB.db) IDB.set('chunks', JSON.stringify({ chunks, rev })); }, 1500); };
   let notifyT = null;
-  function touched() { dirty = true; clearTimeout(notifyT); notifyT = setTimeout(() => (listeners.changed || []).forEach(f => { try { f(); } catch (_) { } }), 250); }
+  function touched() { dirty = true; saveCache(); clearTimeout(notifyT); notifyT = setTimeout(() => (listeners.changed || []).forEach(f => { try { f(); } catch (_) { } }), 250); }
 
   async function commit() {
     const next = toChunks(db), upd = {};
     for (const [p, str] of Object.entries(next)) if (chunks[p] !== str) upd[`${ROOT}/data/${p}`] = str;
     for (const p of Object.keys(chunks)) if (!(p in next)) upd[`${ROOT}/data/${p}`] = null;
     if (!Object.keys(upd).length) return;
-    if (!online) throw new ApiError('لا يوجد اتصال بالإنترنت — لم يتم حفظ العملية. تأكد من الإنترنت وحاول مجدداً', 503);
+    if (!online || navigator.onLine === false) throw new ApiError('هذه العملية تحتاج اتصالاً بالإنترنت — حاول عند عودة الاتصال', 503);
     upd[`${ROOT}/meta/rev`] = rev + 1;   // قواعد قاعدة البيانات ترفض الحفظ إذا سبقه جهاز آخر، فنعيد المحاولة على أحدث بيانات
     await Promise.race([FB.update(FB.ref(fdb), upd), sleep(15000).then(() => { throw new ApiError('انقطع الاتصال أثناء الحفظ — تحقق من آخر العمليات قبل إعادة المحاولة', 503); })]);
   }
@@ -1578,14 +1627,22 @@ firebase/app/dist/esm/index.esm.js:
     FB.onChildChanged(r, snap => { chunks[key(snap)] = snap.val(); touched(); });
     FB.onChildRemoved(r, snap => { delete chunks[key(snap)]; touched(); });
   }
+  // نسخة احتياطية يومية محمية: قواعد قاعدة البيانات تمنع تعديلها أو حذفها قبل مرور 30 يوماً
   async function dailyBackup() {
     try {
-      const d = today(), idx = FB.ref(fdb, `${ROOT}/backupIndex`);
-      const s = await FB.get(idx), keys = Object.keys(s.val() || {}).sort();
-      if (keys.includes(d)) return;
-      const upd = {}; upd[`${ROOT}/backups/${d}`] = JSON.stringify(Object.assign({}, db, { sessions: {} })); upd[`${ROOT}/backupIndex/${d}`] = true;
-      for (const k of keys.slice(0, Math.max(0, keys.length - (KEEP_BACKUPS - 1)))) { upd[`${ROOT}/backups/${k}`] = null; upd[`${ROOT}/backupIndex/${k}`] = null; }
-      await FB.update(FB.ref(fdb), upd);
+      if (!online) return;
+      const d = today(), idx = await FB.get(FB.ref(fdb, `${ROOT}/backupIndex`)), index = idx.val() || {};
+      if (!index[d]) {
+        const at = { '.sv': 'timestamp' }, upd = {};   // وقت الخادم (لا يتأثر بساعة الجهاز)
+        upd[`${ROOT}/backups/${d}`] = { at, data: JSON.stringify(Object.assign({}, fromChunks(chunks), { sessions: {} })) };
+        upd[`${ROOT}/backupIndex/${d}`] = at;
+        await FB.update(FB.ref(fdb), upd);
+      }
+      const old = Date.now() - 35 * 864e5;   // حذف النسخ الأقدم من 35 يوماً لتوفير المساحة
+      for (const [k, at] of Object.entries(index)) if (typeof at === 'number' && at < old) {
+        const upd = {}; upd[`${ROOT}/backups/${k}`] = null; upd[`${ROOT}/backupIndex/${k}`] = null;
+        await FB.update(FB.ref(fdb), upd).catch(() => { });
+      }
     } catch (e) { console.warn('backup', e); }
   }
   // يضمن وجود كل الأقسام حتى لو كانت فارغة
@@ -1765,10 +1822,10 @@ firebase/app/dist/esm/index.esm.js:
     for (const it of items) {
       const p = find('products', it.productId, 'المنتج'), q = num(it.qty);
       if (q <= 0) throw new ApiError('كمية غير صحيحة');
-      if (p.display < q) throw new ApiError(`الكمية المعروضة من «${p.name}» غير كافية (المتوفر ${g(p.display)})`);
+      if (p.display < q && !b._offline) throw new ApiError(`الكمية المعروضة من «${p.name}» غير كافية (المتوفر ${g(p.display)})`);
       lines.push([p, q]);
     }
-    for (const [p, q] of lines) { p.display = r3(p.display - q); total += q * p.price; }
+    for (const [p, q] of lines) { p.display = Math.max(0, r3(p.display - q)); total += q * p.price; }
     const discount = Math.min(num(b.discount), total), net = r2(total - discount);
     const sale = { id: uid(), no: db.sales.length + 1, at: nowIso(), day: today(), user: u.name,
       items: lines.map(([p, q]) => ({ productId: p.id, name: p.name, qty: q, price: p.price, cost: unitCost(p) })),
@@ -1795,7 +1852,7 @@ firebase/app/dist/esm/index.esm.js:
     const mats = Object.fromEntries(db.materials.map(m => [m.id, m]));
     const missing = [];
     for (const r of p.recipe || []) { const m = mats[r.materialId]; if (m && m.qty < r.qty * q) missing.push(`${m.name} (المطلوب ${g(r.qty * q)} ${m.unit}، المتوفر ${g(m.qty)})`); }
-    if (missing.length && !b.force) throw new ApiError('المواد في المخزن غير كافية: ' + missing.join('، '));
+    if (missing.length && !b.force && !b._offline) throw new ApiError('المواد في المخزن غير كافية: ' + missing.join('، '));
     const used = [];
     for (const r of p.recipe || []) { const m = mats[r.materialId]; if (m) { m.qty = r3(Math.max(0, m.qty - r.qty * q)); used.push({ materialId: m.id, name: m.name, qty: r3(r.qty * q) }); } }
     p.display = r3(p.display + q);
@@ -1811,12 +1868,12 @@ firebase/app/dist/esm/index.esm.js:
     let name, value;
     if (b.kind === 'material') {
       const m = find('materials', b.id, 'المادة');
-      if (m.qty < q) throw new ApiError('الكمية أكبر من الموجود في المخزن');
-      m.qty = r3(m.qty - q); name = m.name; value = q * m.avgCost;
+      if (m.qty < q && !b._offline) throw new ApiError('الكمية أكبر من الموجود في المخزن');
+      m.qty = Math.max(0, r3(m.qty - q)); name = m.name; value = q * m.avgCost;
     } else {
       const p = find('products', b.id, 'المنتج');
-      if (p.display < q) throw new ApiError('الكمية أكبر من المعروض');
-      p.display = r3(p.display - q); name = p.name; value = q * unitCost(p);
+      if (p.display < q && !b._offline) throw new ApiError('الكمية أكبر من المعروض');
+      p.display = Math.max(0, r3(p.display - q)); name = p.name; value = q * unitCost(p);
     }
     db.waste.push({ id: uid(), at: nowIso(), day: today(), kind: b.kind || 'product', itemId: b.id, name, qty: q, value: r2(value), reason: b.reason || '', user: u.name });
     audit(u, 'تسجيل تالف', `${g(q)} × ${name}`);
@@ -2134,7 +2191,7 @@ firebase/app/dist/esm/index.esm.js:
 
   /* ------------------------------------------------ واجهة الاستدعاء (بنفس مسارات الخادم القديم) */
   const LOGIN_FAILS = JSON.parse(localStorage.getItem('mk_fails') || '{}');
-  const currentUser = token => { const id = db.sessions[token || '']; return id ? db.users.find(x => x.id === id && x.active !== false) || null : null; };
+  const currentUser = token => { const id = db.sessions[token || ''] || localSessions[token || '']; return id ? db.users.find(x => x.id === id && x.active !== false) || null : null; };
   let queue = Promise.resolve();
   const serial = fn => { const p = queue.then(fn, fn); queue = p.catch(() => { }); return p; };
 
@@ -2162,18 +2219,28 @@ firebase/app/dist/esm/index.esm.js:
         throw new ApiError('اسم المستخدم أو كلمة المرور غير صحيحة', 401);
       }
       delete LOGIN_FAILS[key]; localStorage.setItem('mk_fails', JSON.stringify(LOGIN_FAILS));
+      if (!online) { const t = hex(24); localSessions[t] = u.id; lsSet('mk_lsess', localSessions); return { token: t }; }   // دخول بدون إنترنت على هذا الجهاز
       return mutate(async () => {
         const uu = db.users.find(x => x.id === u.id); const t = hex(24);
         const ks = Object.keys(db.sessions); if (ks.length > 300) for (const k of ks.slice(0, ks.length - 300)) delete db.sessions[k];
         db.sessions[t] = uu.id; audit(uu, 'تسجيل دخول'); return { token: t };
       });
     }
-    if (p === '/api/logout') { await mutate(async () => { delete db.sessions[token || '']; }); return { ok: true }; }
+    if (p === '/api/logout') { delete localSessions[token || '']; lsSet('mk_lsess', localSessions); if (db.sessions[token || ''] && online) await mutate(async () => { delete db.sessions[token || '']; }).catch(() => { }); return { ok: true }; }
     if (p.startsWith('/api/action/')) {
       const name = p.split('/').pop(), A = ACTIONS[name];
       if (!A) throw new ApiError('عملية غير معروفة', 404);
       const u = currentUser(token); if (!u) throw new ApiError('انتهت الجلسة، سجّل الدخول مجدداً', 401);
       if (!A.roles.includes(u.role)) throw new ApiError('ليس لديك صلاحية لهذه العملية', 403);
+      if (!online || navigator.onLine === false) {
+        if (!OFFLINE_OK.has(name)) throw new ApiError('هذه العملية تحتاج اتصالاً بالإنترنت — حاول عند عودة الاتصال', 503);
+        const op = { id: hex(6), name, body: clone(body || {}), uid: u.id, at: Date.now() };
+        const snap = JSON.stringify(db); let res;
+        try { res = runOp(op); } catch (e) { db = JSON.parse(snap); pendingEvents.length = 0; throw e; }
+        op.body._offline = true; pending.push(op); saveQueue(); flushEvents();
+        return Object.assign(clone(res), { ok: true, offline: true });
+      }
+      if (pending.length) await flush();
       const res = await mutate(async () => (await A.fn(currentUser(token), body || {})) || {});
       flushEvents();
       return Object.assign(clone(res), { ok: true });
@@ -2182,29 +2249,53 @@ firebase/app/dist/esm/index.esm.js:
   }
 
   // تشغيل الاتصال بقاعدة البيانات بعد ربط الجهاز بحساب المحل
+  async function loadServer() {
+    const snap = await FB.get(FB.ref(fdb, ROOT + '/data'));
+    const v = snap.val() || {}, fresh = {};
+    for (const [k, str] of Object.entries(v.o || {})) fresh[`o/${k}`] = str;
+    for (const [coll, months] of Object.entries(v.c || {})) for (const [m, str] of Object.entries(months || {})) fresh[`c/${coll}/${m}`] = str;
+    chunks = fresh;
+    rev = (await FB.get(FB.ref(fdb, ROOT + '/meta/rev'))).val() || 0;
+  }
   async function startData() {
     if (started) return; started = true;
-    FB.onValue(FB.ref(fdb, '.info/connected'), s => { online = !!s.val(); (listeners.conn || []).forEach(f => f(online)); });
-    const snap = await FB.get(FB.ref(fdb, ROOT + '/data'));
-    const v = snap.val() || {};
-    for (const [k, str] of Object.entries(v.o || {})) chunks[`o/${k}`] = str;
-    for (const [coll, months] of Object.entries(v.c || {})) for (const [m, str] of Object.entries(months || {})) chunks[`c/${coll}/${m}`] = str;
-    rev = (await FB.get(FB.ref(fdb, ROOT + '/meta/rev'))).val() || 0;
-    FB.onValue(FB.ref(fdb, ROOT + '/meta/rev'), s => { rev = s.val() || 0; });
+    try { await IDB.open(); const c = await IDB.get('chunks'); if (c) { const o = JSON.parse(c); chunks = o.chunks || {}; rev = o.rev || 0; } } catch (_) { }
+    FB.onValue(FB.ref(fdb, '.info/connected'), s => {
+      const was = online; online = !!s.val();
+      (listeners.conn || []).forEach(f => f(online));
+      if (online && !was) serial(async () => {
+        if (startedOffline) { try { await loadServer(); startedOffline = false; dirty = true; } catch (_) { } }
+        await flush(); dailyBackup();
+      });
+    });
+    let loaded = false;
+    try { await Promise.race([loadServer().then(() => { loaded = true; }), sleep(navigator.onLine === false ? 300 : 8000)]); } catch (_) { }
+    if (!loaded) {
+      if (!chunks['o/users']) throw new Error('يحتاج التطبيق اتصالاً بالإنترنت عند فتحه أول مرة على هذا الجهاز');
+      startedOffline = true;
+    }
+    FB.onValue(FB.ref(fdb, ROOT + '/meta/rev'), s => { rev = s.val() || 0; saveCache(); });
     watch('o'); CHUNKED.forEach(k => watch('c/' + k));
-    for (let w = 0; !online && w < 40; w++) await sleep(100);
+    if (loaded) for (let w = 0; !online && w < 40; w++) await sleep(100);
     if (!chunks['o/users']) {   // أول تشغيل: قاعدة البيانات فارغة
       db = await seed(); genRecurring();
       try { await commit(); } catch (e) { console.warn('seed', e); }
       dirty = true;
-    } else {
+    } else if (loaded && online) {
       dirty = true; sync();
-      const before = JSON.stringify(toChunks(db));
-      db = await migrate(db); genRecurring();
-      if (JSON.stringify(toChunks(db)) !== before) await mutate(async () => { db = await migrate(db); genRecurring(); }).catch(() => { });
+      const before = JSON.stringify(toChunks(fromChunks(chunks)));
+      let m = await migrate(fromChunks(chunks)); fixShape(m);
+      if (JSON.stringify(toChunks(m)) !== before) await mutate(async () => { db = await migrate(db); }).catch(() => { });
     }
-    sync(); dailyBackup();
-    setInterval(() => serial(async () => { sync(); if (genRecurring().length) await mutate(async () => { genRecurring(); }).catch(() => { }); else dirty = true; }), 60000);
+    dirty = true; sync(); saveCache();
+    if (online) { await flush(); dailyBackup(); }
+    setInterval(() => serial(async () => {
+      if (!online) return;
+      if (pending.length) await flush();
+      sync(); const probe = JSON.stringify(db.expenses.length);
+      if (genRecurring().length) await mutate(async () => { genRecurring(); }).catch(() => { });
+      else if (probe !== JSON.stringify(db.expenses.length)) dirty = true;
+    }), 60000);
   }
 
   // النتيجة: 'config' (لم تُضبط إعدادات Firebase بعد) أو 'link' (الجهاز غير مربوط) أو 'ok'
@@ -2245,6 +2336,9 @@ firebase/app/dist/esm/index.esm.js:
     },
     async unlinkDevice() { await FB.signOut(auth); localStorage.removeItem('tk'); location.reload(); },
     isOnline: () => online,
+    pendingCount: () => pending.length,
+    failedOps: () => failed.slice().reverse(),
+    clearFailed() { failed = []; lsSet('mk_failed', []); },
     shopEmail: () => CFG.shopEmail || '',
     on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
     async exportBackup(token) {
@@ -2267,7 +2361,7 @@ firebase/app/dist/esm/index.esm.js:
       });
     },
     async listBackups() { const s = await FB.get(FB.ref(fdb, ROOT + '/backupIndex')); return Object.keys(s.val() || {}).sort().reverse().map(k => 'backup-' + k); },
-    async getBackup(k) { const s = await FB.get(FB.ref(fdb, `${ROOT}/backups/${k.replace('backup-', '')}`)); return s.val() || '{}'; },
+    async getBackup(k) { const s = await FB.get(FB.ref(fdb, `${ROOT}/backups/${k.replace('backup-', '')}`)); const v = s.val(); return !v ? '{}' : typeof v === 'string' ? v : (v.data || '{}'); },
     storageKind: () => 'Firebase',
   };
 })();
@@ -2334,7 +2428,8 @@ async function api(path, body) {
 async function act(name, body, okMsg) {
   try {
     const r = await api('/api/action/' + name, body || {});
-    if (r.status === 'pending') toast('تم الإرسال — بانتظار موافقة المحاسب', 'ok');
+    if (r.offline) toast('📴 حُفظت على الجهاز — تُرفع تلقائياً عند عودة الإنترنت', 'ok');
+    else if (r.status === 'pending') toast('تم الإرسال — بانتظار موافقة المحاسب', 'ok');
     else if (okMsg) toast(okMsg, 'ok');
     await refresh();
     return r;
@@ -2357,10 +2452,19 @@ function connectLive() {
   LocalBackend.on('sale', d => { try { window.Shop3D && Shop3D.pulse(d.items, 'sale'); } catch (_) { } });
   LocalBackend.on('produce', d => { try { window.Shop3D && Shop3D.pulse([d], 'produce'); } catch (_) { } });
 }
-function setLive() { const on = LocalBackend.isOnline(); const el = $('#live'); if (el) { el.className = 'live' + (on ? '' : ' off'); el.textContent = on ? 'متصل مباشر' : 'غير متصل'; } let bar = $('#offbar');
+function setLive() {
+  const on = LocalBackend.isOnline(), n = LocalBackend.pendingCount(), el = $('#live');
+  if (el) { el.className = 'live' + (on && !n ? '' : ' off'); el.textContent = on ? (n ? `جارِ رفع ${n}…` : 'متصل مباشر') : (n ? `بدون إنترنت • ${n} بانتظار الرفع` : 'بدون إنترنت'); }
+  let bar = $('#offbar');
   if (on || !S.st) { if (bar) bar.remove(); return; }
-  if (!bar) { bar = document.createElement('div'); bar.id = 'offbar'; bar.className = 'offline-bar'; bar.textContent = '⚠️ لا يوجد اتصال بالإنترنت — يمكنك التصفح، لكن لن تُحفظ أي عملية حتى يعود الاتصال.'; document.body.prepend(bar); } }
+  if (!bar) { bar = document.createElement('div'); bar.id = 'offbar'; bar.className = 'offline-bar'; document.body.prepend(bar); }
+  bar.textContent = `📴 لا يوجد إنترنت — البيع والإنتاج والمصاريف والطلبات تُحفظ على هذا الجهاز وتُرفع تلقائياً عند عودة الاتصال${n ? ` (${n} عملية بانتظار الرفع)` : ''}. باقي العمليات تحتاج إنترنت.`;
+}
 LocalBackend.on('conn', () => { setLive(); if (LocalBackend.isOnline() && S.st) refresh(true).catch(() => { }); });
+LocalBackend.on('queue', () => setLive());
+LocalBackend.on('flushed', n => { toast(`✔ تم رفع ${n} عملية محفوظة إلى قاعدة البيانات`, 'ok'); if (S.st) refresh(true).catch(() => { }); setLive(); });
+LocalBackend.on('failed', msg => { toast('⚠️ تعذر رفع عملية محفوظة: ' + msg + ' — راجع الإعدادات', 'err'); });
+const offlineNote = () => LocalBackend.isOnline() ? '' : '<div class="hint" style="margin:0 0 10px">📴 محفوظة على الجهاز — رقم الفاتورة مؤقت وسيُثبّت عند عودة الإنترنت</div>';
 
 /* ---------------- التثبيت كتطبيق على الهاتف */
 let installEvt = null;
@@ -2368,7 +2472,7 @@ const standalone = () => matchMedia('(display-mode: standalone)').matches || nav
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; if (S.st) render(); });
 window.addEventListener('appinstalled', () => { installEvt = null; localStorage.setItem('noTip', '1'); if (S.st) render(); });
 const NATIVE = !!window.AndroidApp;  // داخل تطبيق أندرويد
-if (!NATIVE && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol) && window.isSecureContext) Promise.reject().catch(() => { });
+if (!NATIVE && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol) && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => { });
 function installTip() {
   if (NATIVE || location.protocol === 'file:' || standalone() || localStorage.getItem('noTip') || !matchMedia('(max-width:860px)').matches) return '';
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
@@ -2759,7 +2863,7 @@ V.settings = () => {
     <div class="row"><button class="btn primary" onclick="A.exportBackup()">⬇ تنزيل نسخة احتياطية الآن</button>
     <button class="btn" onclick="A.importBackup()">⬆ استرجاع من ملف</button></div>
     <p class="muted small">الاسترجاع يستبدل بيانات <b>كل الأجهزة</b>. يقبل أيضاً ملف <code>db.json</code> من نسخة الكمبيوتر القديمة لنقل بياناتك الحالية.</p>
-    <h3 style="margin-top:18px">النسخ التلقائية اليومية</h3><div id="autobk" class="muted small">...</div>
+    <h3 style="margin-top:18px">النسخ التلقائية اليومية (محمية)</h3><div id="autobk" class="muted small">...</div><div id="failedops"></div>
     <h3 style="margin-top:18px">هذا الجهاز</h3><p class="muted small" style="margin-top:0">مربوط بحساب المحل: <b dir="ltr">${esc(LocalBackend.shopEmail())}</b></p>
     <h3 style="margin-top:18px">🔗 رابط ربط الأجهزة الأخرى</h3><p class="muted small" style="margin-top:0">أرسل هذا الرابط لأي هاتف أو لابتوب (واتساب مثلاً). عند فتحه يطلب كلمة مرور حساب المحل فقط.</p>
     <div class="row"><button class="btn primary" onclick="copyText(deviceLink(),'تم نسخ الرابط ✔')">📋 نسخ الرابط</button>${navigator.share ? `<button class="btn" onclick="navigator.share({title:'Mr.Karam',url:deviceLink()}).catch(()=>{})">📤 مشاركة</button>` : ''}</div>
@@ -2795,7 +2899,16 @@ const A = window.A = {
   async listAuto() {
     const box = $('#autobk'); if (!box) return;
     const ks = await LocalBackend.listBackups();
-    box.innerHTML = ks.length ? ks.map(k => `<div class="row" style="justify-content:space-between;border-bottom:1px solid var(--line);padding:4px 0"><span dir="ltr">${esc(k.replace('backup-', ''))}</span><button class="btn sm" onclick="A.dlAuto('${esc(k)}')">تنزيل</button></div>`).join('') : 'لا توجد نسخ بعد';
+    box.innerHTML = (ks.length ? ks.map(k => `<div class="row" style="justify-content:space-between;border-bottom:1px solid var(--line);padding:4px 0"><span dir="ltr">${esc(k.replace('backup-', ''))}</span><span class="row"><button class="btn sm" onclick="A.dlAuto('${esc(k)}')">تنزيل</button><button class="btn sm bad" onclick="A.restoreAuto('${esc(k)}')">استرجاع</button></span></div>`).join('') : 'لا توجد نسخ بعد')
+      + '<p class="muted small" style="margin:8px 0 0">🔒 هذه النسخ محمية: لا يمكن تعديلها أو حذفها من أي جهاز قبل مرور 30 يوماً، حتى لو حُذفت البيانات بالخطأ.</p>';
+    const fl = LocalBackend.failedOps(), fb = $('#failedops');
+    if (fb) fb.innerHTML = fl.length ? `<h3 style="margin-top:18px">⚠️ عمليات بدون إنترنت تعذر رفعها</h3>` + fl.map(f => `<div class="small" style="border-bottom:1px solid var(--line);padding:4px 0"><b>${esc(f.user)}</b> — ${esc(new Date(f.at).toLocaleString('en-GB'))}<br>${esc(f.name)}: ${esc(f.error)}</div>`).join('') + `<button class="btn sm" style="margin-top:6px" onclick="LocalBackend.clearFailed();A.listAuto()">مسح القائمة</button>` : '';
+  },
+  async restoreAuto(k) {
+    const d = k.replace('backup-', '');
+    if (!confirm('استرجاع كل البيانات كما كانت يوم ' + d + '؟ سيتم استبدال البيانات الحالية على كل الأجهزة. (يُنصح بتنزيل نسخة من الوضع الحالي أولاً)')) return;
+    try { await LocalBackend.importBackup(S.token, await LocalBackend.getBackup(k)); toast('تم الاسترجاع ✔ سجّل الدخول من جديد', 'ok'); S.token = ''; localStorage.removeItem('tk'); setTimeout(() => location.reload(), 1200); }
+    catch (e) { toast(e.message, 'err'); }
   },
   async dlAuto(k) { A.exportBackup(await LocalBackend.getBackup(k), `mrkaram-${k}.json`); },
   printPage() { if (NATIVE) AndroidApp.printPage(); else window.print(); },
@@ -2831,7 +2944,7 @@ const A = window.A = {
       <div style="font-size:13px">فاتورة رقم #${s.no}<br>${dt(s.at)}<br>الكاشير: ${esc(s.user)}${s.customer ? '<br>الزبون: ' + esc(s.customer) : ''}</div><hr>
       <table style="width:100%;font-size:13px">${s.items.map(i => `<tr><td>${esc(i.name)} ×${n0(i.qty)}</td><td style="text-align:left">${money(i.qty * i.price)}</td></tr>`).join('')}</table><hr>
       ${s.discount ? `<div>الخصم: ${money(s.discount)}</div>` : ''}<div style="font-size:18px;font-weight:800">الإجمالي: ${money(s.net)}</div><div style="font-size:12px">الدفع: ${esc(s.payment)}</div><p style="text-align:center">شكراً لزيارتكم 🍰</p></div>`;
-    modal(html + `<div class="row end"><button class="btn" onclick="closeModal()">إغلاق</button><button class="btn primary" onclick="A.printRcpt()">🖨 طباعة</button></div>`);
+    modal(offlineNote() + html + `<div class="row end"><button class="btn" onclick="closeModal()">إغلاق</button><button class="btn primary" onclick="A.printRcpt()">🖨 طباعة</button></div>`);
   },
   printRcpt() { if (NATIVE) return AndroidApp.printHtml(`<html dir="rtl"><head><meta charset="utf-8"></head><body>${$('#rcpt').outerHTML}</body></html>`); const w = window.open('', '_blank', 'width=360,height=600'); if (!w) return toast('اسمح بالنوافذ المنبثقة للطباعة', 'err'); w.document.write(`<html dir="rtl"><head><meta charset="utf-8"><title>فاتورة</title></head><body>${$('#rcpt').outerHTML}<script>print();setTimeout(close,500)<\/script></body></html>`); w.document.close(); },
   voidSale(id) { confirmBox('إلغاء الفاتورة سيعيد القطع للمعروض ويخصم المبلغ من الصندوق. متابعة؟', () => act('voidSale', { id }, 'تم إلغاء الفاتورة')); },
@@ -2988,9 +3101,11 @@ document.addEventListener('submit', e => {
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
-const rulesText = email => JSON.stringify({ rules: { shop: {
-  '.read': `auth != null && auth.token.email == '${email}'`, '.write': `auth != null && auth.token.email == '${email}'`,
-  meta: { rev: { '.validate': 'newData.isNumber() && ((!data.exists() && newData.val() == 1) || newData.val() == data.val() + 1)' } } } } }, null, 2);
+const rulesText = email => { const A = `auth != null && auth.token.email == '${email}'`; return JSON.stringify({ rules: { shop: {
+  '.read': A, data: { '.write': A },
+  meta: { '.write': A, rev: { '.validate': 'newData.isNumber() && ((!data.exists() && newData.val() == 1) || newData.val() == data.val() + 1)' } },
+  backups: { $day: { '.write': A + " && ((!data.exists() && newData.child('at').isNumber() && newData.child('at').val() <= now && newData.child('at').val() > now - 3600000 && newData.child('data').isString()) || (!newData.exists() && data.child('at').isNumber() && data.child('at').val() < now - 2592000000))" } },
+  backupIndex: { $day: { '.write': A + " && ((!data.exists() && newData.isNumber() && newData.val() <= now && newData.val() > now - 3600000) || (!newData.exists() && data.isNumber() && data.val() < now - 2592000000))" } } } } }, null, 2); };
 function copyText(t, msg) {
   const done = () => toast(msg || 'تم النسخ ✔', 'ok');
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(t).then(done, () => fallback()); else fallback();
