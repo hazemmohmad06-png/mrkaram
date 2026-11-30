@@ -2114,6 +2114,26 @@ firebase/app/dist/esm/index.esm.js:
     }
     audit(u, 'حفظ مستخدم', username);
   });
+  // تصفير البيانات (للمدير فقط) — يختار ما يُحذف
+  action(['admin'], function resetData(u, b) {
+    if (String(b.confirm || '').trim() !== 'تصفير') throw new ApiError('اكتب كلمة «تصفير» للتأكيد');
+    const done = [];
+    if (b.transactions) {
+      for (const k of ['sales', 'purchases', 'production', 'waste', 'orders', 'cash', 'closings', 'payroll', 'advances']) db[k] = [];
+      // الفواتير الشهرية التي صدرت تبقى كأثر مخفي (بدون أي مبلغ) حتى لا تُنشأ وتُخصم من جديد لنفس الأشهر
+      db.expenses = db.expenses.filter(e => e.recurringId).map(e => Object.assign(e, { status: 'deleted', deletedBy: u.name, deletedAt: nowIso() }));
+      for (const s2 of db.suppliers) s2.balance = 0;
+      db.audit = [];
+      done.push('كل العمليات والفواتير');
+    }
+    if (b.zeroBalance) { db.settings.openingBalance = 0; done.push('رصيد الصندوق = 0'); }
+    if (b.stock) { for (const p of db.products) p.display = 0; for (const m of db.materials) m.qty = 0; done.push('كميات المعروض والمخزن'); }
+    if (b.masters) { db.products = []; db.materials = []; db.suppliers = []; db.employees = []; done.push('الأصناف والمواد والموردين والموظفين'); }
+    if (b.recurring) { db.recurring = []; db.expenses = db.expenses.filter(e => !e.recurringId); done.push('الفواتير الشهرية الثابتة'); }
+    if (!done.length) throw new ApiError('اختر شيئاً واحداً على الأقل');
+    audit(u, 'تصفير البيانات', done.join('، '));
+    return { done: done.join('، ') };
+  });
   action(['admin'], function saveSettings(u, b) {
     const s = db.settings;
     for (const k of ['shopName', 'currency', 'address', 'phone']) if (k in b) s[k] = b[k];
@@ -2906,6 +2926,8 @@ V.settings = () => {
     <button class="btn" onclick="A.importBackup()">⬆ استرجاع من ملف</button></div>
     <p class="muted small">الاسترجاع يستبدل بيانات <b>كل الأجهزة</b>. يقبل أيضاً ملف <code>db.json</code> من نسخة الكمبيوتر القديمة لنقل بياناتك الحالية.</p>
     <h3 style="margin-top:18px">النسخ التلقائية اليومية (محمية)</h3><div id="autobk" class="muted small">...</div><div id="failedops"></div>
+    <h3 style="margin-top:18px">🧹 تصفير البيانات</h3><p class="muted small" style="margin-top:0">لحذف البيانات التجريبية والبدء من الصفر. المستخدمون وكلمات المرور لا تُحذف.</p>
+    <button class="btn bad" onclick="A.resetData()">تصفير الحساب وحذف الفواتير التجريبية…</button>
     <h3 style="margin-top:18px">هذا الجهاز</h3><p class="muted small" style="margin-top:0">مربوط بحساب المحل: <b dir="ltr">${esc(LocalBackend.shopEmail())}</b></p>
     <h3 style="margin-top:18px">🔗 رابط ربط الأجهزة الأخرى</h3><p class="muted small" style="margin-top:0">أرسل هذا الرابط لأي هاتف أو لابتوب (واتساب مثلاً). عند فتحه يطلب كلمة مرور حساب المحل فقط.</p>
     <div class="row"><button class="btn primary" onclick="copyText(deviceLink(),'تم نسخ الرابط ✔')">📋 نسخ الرابط</button>${navigator.share ? `<button class="btn" onclick="navigator.share({title:'Mr.Karam',url:deviceLink()}).catch(()=>{})">📤 مشاركة</button>` : ''}</div>
@@ -3106,6 +3128,24 @@ const A = window.A = {
       ${pend.length ? `<label class="f full" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="rmpend" checked> إلغاء ${pend.length} فاتورة مستحقة لم تُدفع بعد (${money(sum(pend, e => e.amount))})</label>` : ''}
       <div class="row end" style="margin-top:12px"><button class="btn" onclick="closeModal()">تراجع</button><button class="btn bad" id="rmgo">حذف نهائياً</button></div>`);
     $('#rmgo').onclick = async () => { const rm = !!($('#rmpend') && $('#rmpend').checked); closeModal(); try { const res = await act('deleteRecurring', { id, removePending: rm }, 'تم حذف الفاتورة الشهرية'); if (res.cancelled) toast(`وأُلغيت ${res.cancelled} فاتورة مستحقة`, 'ok'); } catch (_) { } };
+  },
+  resetData() {
+    const ck = (id, l, on) => `<label class="f full" style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" id="${id}" ${on ? 'checked' : ''} style="margin-top:4px"> <span>${l}</span></label>`;
+    modal(`<h3 style="margin-top:0">🧹 تصفير البيانات</h3>
+      <p class="muted small" style="margin-top:0">يُنصح أولاً بتنزيل نسخة احتياطية. التغيير يظهر على كل الأجهزة.</p>
+      <div class="row" style="margin-bottom:10px"><button class="btn sm" onclick="A.exportBackup()">⬇ تنزيل نسخة احتياطية أولاً</button></div>
+      ${ck('rs_tx', '<b>حذف كل العمليات والفواتير</b> — المبيعات، المشتريات، المصاريف، الإنتاج، التالف، الطلبات، الرواتب والسلف، حركات الصندوق، الإغلاقات، سجل العمليات، وديون الموردين', true)}
+      ${ck('rs_bal', '<b>رصيد الصندوق الافتتاحي = 0</b>', true)}
+      ${ck('rs_stock', '<b>تصفير كميات المعروض والمخزن</b> (تبقى الأصناف والمواد نفسها)', true)}
+      ${ck('rs_master', '<b>حذف الأصناف والمواد والموردين والموظفين</b> (البيانات التجريبية الأولى) — اتركه بدون تحديد إذا أدخلت أصنافك الحقيقية', false)}
+      ${ck('rs_rec', '<b>حذف الفواتير الشهرية الثابتة</b> (الإيجار، الديكور…)', false)}
+      <label class="f full"><span>للتأكيد اكتب كلمة: <b>تصفير</b></span><input id="rs_cf" autocomplete="off"></label>
+      <div class="row end" style="margin-top:12px"><button class="btn" onclick="closeModal()">تراجع</button><button class="btn bad" id="rs_go">تصفير الآن</button></div>`);
+    $('#rs_go').onclick = async () => {
+      const v = id => !!($('#' + id) && $('#' + id).checked);
+      const body = { transactions: v('rs_tx'), zeroBalance: v('rs_bal'), stock: v('rs_stock'), masters: v('rs_master'), recurring: v('rs_rec'), confirm: $('#rs_cf').value };
+      try { const r = await act('resetData', body); closeModal(); toast('تم التصفير ✔ ' + r.done, 'ok'); } catch (_) { }
+    };
   },
   delExp(id) {
     const e = byId(S.st.expenses, id); if (!e) return;
