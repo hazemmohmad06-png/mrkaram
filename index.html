@@ -1782,7 +1782,10 @@ firebase/app/dist/esm/index.esm.js:
     const created = [];
     const t = parseDate(today()), tk = t.getFullYear() * 12 + t.getMonth();
     if (!Array.isArray(db.recurring)) db.recurring = [];
+    // الفواتير الثابتة تُخصم من الصندوق تلقائياً يوم استحقاقها
+    for (const e of db.expenses) if (e.recurringId && e.status === 'pending' && e.day <= today()) { approveExp(SYSTEM_USER, e); created.push(e); }
     for (const r of db.recurring) {
+      r.autoPay = true;
       if (!r.active || num(r.amount) <= 0) continue;
       const sd = parseDate(r.startDate); if (!sd) continue;
       const done = new Set(db.expenses.filter(e => e.recurringId === r.id).map(e => e.period));
@@ -1798,7 +1801,7 @@ firebase/app/dist/esm/index.esm.js:
           const label = inst ? ` — القسط ${n} من ${inst}` : '';
           const e = { id: uid(), at: nowIso(), day: isoDate(due), category: r.category || 'نثريات', amount: num(r.amount), note: `${r.name} لشهر ${period}${label}`, user: SYSTEM_USER.name, status: 'pending', recurringId: r.id, period };
           db.expenses.push(e);
-          if (r.autoPay) approveExp(SYSTEM_USER, e);
+          approveExp(SYSTEM_USER, e);
           done.add(period); created.push(e);
         }
         m++; if (m > 12) { y++; m = 1; }
@@ -1980,7 +1983,7 @@ firebase/app/dist/esm/index.esm.js:
     const day = Math.trunc(num(b.day, 1));
     if (!(day >= 1 && day <= 31)) throw new ApiError('يوم الاستحقاق يجب أن يكون بين 1 و 31');
     const data = { name, category: b.category || 'نثريات', amount: num(b.amount), day, startDate: b.startDate, endDate: b.endDate || '',
-      installments: Math.max(0, Math.trunc(num(b.installments))), autoPay: !!b.autoPay, active: b.active === undefined ? true : !!b.active, note: b.note || '' };
+      installments: Math.max(0, Math.trunc(num(b.installments))), autoPay: true, active: b.active === undefined ? true : !!b.active, note: b.note || '' };
     if (b.id) { const r = find('recurring', b.id, 'الفاتورة'); Object.assign(r, data); if (data.active) delete r.finished; }
     else db.recurring.push(Object.assign({}, data, { id: uid(), generated: 0 }));
     const created = genRecurring();
@@ -2001,6 +2004,20 @@ firebase/app/dist/esm/index.esm.js:
     const a = num(b.amount); if (a <= 0) throw new ApiError('أدخل مبلغاً صحيحاً');
     const old = e.amount; e.amount = a; if (b.note !== undefined) e.note = b.note; if (parseDate(b.day)) e.day = b.day;
     audit(u, 'تعديل فاتورة مستحقة', `${e.note}: ${f0(old)} ← ${f0(a)}`);
+  });
+  // حذف مصروف (معتمد أو معلق أو مرفوض) — إذا كان معتمداً يُعاد مبلغه إلى الصندوق
+  action(['admin', 'accountant'], function deleteExpense(u, b) {
+    const e = find('expenses', b.id, 'المصروف');
+    if (e.status === 'deleted') throw new ApiError('المصروف محذوف مسبقاً');
+    let back = 0;
+    if (e.status === 'approved') {
+      const before = db.cash.length;
+      db.cash = db.cash.filter(c => !(c.ref === e.id && c.type === 'out'));
+      back = before - db.cash.length ? e.amount : 0;
+    }
+    e.prevStatus = e.status; e.status = 'deleted'; e.deletedBy = u.name; e.deletedAt = nowIso();   // يبقى أثره حتى لا تُعاد الفاتورة الشهرية لنفس الشهر
+    audit(u, 'حذف مصروف', `${e.category}: ${f0(e.amount)} — ${e.note}` + (back ? ' (أُعيد المبلغ للصندوق)' : ''));
+    return { refunded: back };
   });
   action(['admin', 'accountant'], function approveExpense(u, b) {
     const e = find('expenses', b.id, 'المصروف');
@@ -2132,7 +2149,7 @@ firebase/app/dist/esm/index.esm.js:
       orders: db.orders.slice(-300), expenseCategories: db.expenseCategories,
       production: db.production.filter(p => p.day >= since30).slice(-500),
       mySales: db.sales.filter(s => s.day === d).slice(-200),
-      myExpenses: db.expenses.filter(e => e.user === u.name).slice(-100),
+      myExpenses: db.expenses.filter(e => e.user === u.name && e.status !== 'deleted').slice(-100),
       waste: db.waste.slice(-300),
     };
     if (role === 'baker') {
@@ -2143,7 +2160,7 @@ firebase/app/dist/esm/index.esm.js:
       const since = daysAgo(60);
       const todaySales = db.sales.filter(s => s.day === d && !s.void), todayOut = db.cash.filter(c => c.day === d && c.type === 'out');
       Object.assign(st, {
-        suppliers: db.suppliers, purchases: db.purchases.slice(-400), expenses: db.expenses.slice(-500), employees: db.employees,
+        suppliers: db.suppliers, purchases: db.purchases.slice(-400), expenses: db.expenses.filter(e => e.status !== 'deleted').slice(-500), employees: db.employees,
         advances: db.advances.slice(-300), payroll: db.payroll.slice(-400),
         cash: db.cash.filter(c => c.day >= since).slice(-1500), sales: db.sales.filter(s => s.day >= since).slice(-2000),
         closings: db.closings.slice(-100),
@@ -2772,7 +2789,7 @@ V.expenses = () => {
   const list = (isFin() ? st.expenses : st.myExpenses).slice().reverse();
   const mon = list.filter(e => e.day.startsWith(st.month) && e.status === 'approved');
   return head + `<div class="row" style="margin-bottom:12px"><div class="kpi" style="min-width:220px"><div class="l">مصاريف الشهر المعتمدة</div><div class="v">${money(sum(mon, e => e.amount))}</div></div><span class="spacer"></span><button class="btn primary" onclick="A.expense()">+ تسجيل مصروف</button></div>
-  <div class="card">${table([{ l: 'التاريخ', n: 1, f: e => esc(e.day) }, { l: 'البند', f: e => `<b>${esc(e.category)}</b>${e.recurringId ? ' <span class="pill acc">📅 شهرية</span>' : ''}` }, { l: 'البيان', f: e => esc(e.note) }, { l: 'المبلغ', n: 1, f: e => money(e.amount) }, { l: 'الحالة', f: e => e.recurringId && e.status === 'pending' ? '<span class="pill warn">مستحقة — بانتظار تأكيد الدفع</span>' : pill(e.status) }, { l: 'سجّله', f: e => esc(e.user) }, { l: 'اعتمده', f: e => esc(e.approvedBy || '') }], list)}</div>`;
+  <div class="card">${table([{ l: 'التاريخ', n: 1, f: e => esc(e.day) }, { l: 'البند', f: e => `<b>${esc(e.category)}</b>${e.recurringId ? ' <span class="pill acc">📅 شهرية</span>' : ''}` }, { l: 'البيان', f: e => esc(e.note) }, { l: 'المبلغ', n: 1, f: e => money(e.amount) }, { l: 'الحالة', f: e => e.recurringId && e.status === 'pending' ? '<span class="pill warn">مستحقة — بانتظار تأكيد الدفع</span>' : pill(e.status) }, { l: 'سجّله', f: e => esc(e.user) }, { l: 'اعتمده', f: e => esc(e.approvedBy || '') }].concat(isFin() ? [{ l: '', f: e => `<button class="btn sm bad" onclick="A.delExp('${e.id}')">🗑 حذف</button>` }] : []), list)}</div>`;
 };
 
 V.recurring = () => {
@@ -2789,7 +2806,7 @@ V.recurring = () => {
     { l: 'الاستحقاق', f: r => `<span style="white-space:nowrap">يوم ${r.day} من كل شهر</span><div class="small muted" style="white-space:nowrap">من ${esc(r.startDate)}${r.endDate ? ' حتى ' + esc(r.endDate) : ''}</div>` },
     { l: 'الأقساط', n: 1, f: r => r.installments ? `${r.generated || 0} / ${r.installments}<div class="bar" style="width:80px;margin-top:4px"><i style="width:${Math.min(100, (r.generated || 0) / r.installments * 100)}%"></i></div><div class="small muted">المتبقي ${money((r.installments - (r.generated || 0)) * r.amount)}</div>` : `مستمرة<div class="small muted">صدر منها ${r.generated || 0}</div>` },
     { l: 'الاستحقاق القادم', n: 1, f: r => r.active && r.nextDue ? esc(r.nextDue) : '—' },
-    { l: 'الدفع', f: r => r.autoPay ? '<span class="pill">يُخصم تلقائياً</span>' : '<span class="pill">بعد تأكيد المحاسب</span>' },
+    { l: 'الدفع', f: r => '<span class="pill">يُخصم تلقائياً من الصندوق</span>' },
     { l: 'الحالة', f: r => r.finished ? '<span class="pill ok">انتهت الأقساط ✔</span>' : r.active ? '<span class="pill ok">فعّالة</span>' : '<span class="pill warn">موقوفة</span>' },
   ], R, 'لا توجد فواتير شهرية بعد')}</div>
   ${due.length ? `<div class="card"><h3>⏳ فواتير مستحقة بانتظار تأكيد الدفع</h3>${table([{ l: 'تاريخ الاستحقاق', n: 1, f: e => esc(e.day) }, { l: 'البيان', f: e => esc(e.note) }, { l: 'المبلغ', n: 1, f: e => `<b>${money(e.amount)}</b>` }, { l: '', f: e => `<div class="row"><button class="btn sm ok" onclick="A.ap('approveExpense','${e.id}')">تم الدفع ✔</button><button class="btn sm" onclick="A.editDue('${e.id}')">✏️ تعديل المبلغ</button><button class="btn sm bad" onclick="A.ap('rejectExpense','${e.id}')">إلغاء</button></div>` }], due)}</div>` : ''}`;
@@ -3070,7 +3087,6 @@ const A = window.A = {
       { k: 'installments', l: 'عدد الأشهر / الأقساط (0 = مستمرة بدون نهاية)', type: 'number' },
       { k: 'endDate', l: 'تاريخ الانتهاء (اختياري)', type: 'date' },
       { k: 'note', l: 'ملاحظة', full: 1 },
-      { k: 'autoPay', l: 'تُخصم من الصندوق تلقائياً بدون انتظار تأكيد المحاسب', type: 'checkbox', full: 1 },
       { k: 'active', l: 'الفاتورة فعّالة', type: 'checkbox', full: 1 },
     ];
     const extra = `<div class="small muted" id="rechint" style="margin-bottom:8px"></div>
@@ -3090,6 +3106,12 @@ const A = window.A = {
       ${pend.length ? `<label class="f full" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="rmpend" checked> إلغاء ${pend.length} فاتورة مستحقة لم تُدفع بعد (${money(sum(pend, e => e.amount))})</label>` : ''}
       <div class="row end" style="margin-top:12px"><button class="btn" onclick="closeModal()">تراجع</button><button class="btn bad" id="rmgo">حذف نهائياً</button></div>`);
     $('#rmgo').onclick = async () => { const rm = !!($('#rmpend') && $('#rmpend').checked); closeModal(); try { const res = await act('deleteRecurring', { id, removePending: rm }, 'تم حذف الفاتورة الشهرية'); if (res.cancelled) toast(`وأُلغيت ${res.cancelled} فاتورة مستحقة`, 'ok'); } catch (_) { } };
+  },
+  delExp(id) {
+    const e = byId(S.st.expenses, id); if (!e) return;
+    const back = e.status === 'approved';
+    confirmBox(`حذف المصروف «${esc(e.category)} — ${esc(e.note || '')}» بقيمة ${money(e.amount)}؟${back ? '<br><b>سيُعاد المبلغ إلى رصيد الصندوق.</b>' : ''}`,
+      async () => { try { const r = await act('deleteExpense', { id }, 'تم حذف المصروف'); if (r.refunded) toast(`أُعيد ${money(r.refunded)} إلى الصندوق`, 'ok'); } catch (_) { } });
   },
   editDue(id) {
     const e = byId(S.st.expenses, id);
