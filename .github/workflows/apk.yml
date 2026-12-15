@@ -1,4 +1,5 @@
-# يبني تطبيق Mr.Karam لأندرويد (ملف APK) تلقائياً، وينشره في صفحة Releases
+# يبني تطبيق Mr.Karam لأندرويد (ملف APK) ويضع رابط تحميله في صفحة Releases
+# يعتمد فقط على الأدوات الموجودة على خادم GitHub (بدون إضافات خارجية)
 name: Build Android APK
 on:
   push:
@@ -10,17 +11,24 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.14.3'
-      - name: Create Android project
+      - name: Build APK
+        shell: bash
         run: |
+          set -euo pipefail
+          echo "== تجهيز الأدوات"
+          git clone --depth 1 "https://github.com/${{ github.repository }}" src
+          cd src
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$JAVA_HOME}"; export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" > /dev/null || true
+          curl -sSL -o gradle.zip https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          unzip -q gradle.zip
+          export PATH="$PWD/gradle-8.14.3/bin:$PATH"
+          gradle --version
+          echo "== إنشاء مشروع أندرويد"
           set -e
           mkdir -p android/app/src/main/java/com/mrkaram/app android/app/src/main/res/values android/app/src/main/res/mipmap-xxxhdpi
           cd android
@@ -277,16 +285,15 @@ jobs:
           print('icon ok')
           EOF_X
 
-      - name: Build APK
-        working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
-      - name: Rename
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk MrKaram.apk
+          echo "== بناء التطبيق"
+          gradle assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/MrKaram.apk"
+          ls -la "$GITHUB_WORKSPACE/MrKaram.apk"
+
       - name: Publish download link
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: apk
-          name: Mr.Karam Android
-          body: 'حمّل الملف MrKaram.apk من الأسفل وثبّته على هاتف أندرويد'
-          files: MrKaram.apk
-          make_latest: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete apk --yes --cleanup-tag -R "${{ github.repository }}" || true
+          gh release create apk MrKaram.apk -R "${{ github.repository }}" --title "Mr.Karam Android" --notes "حمّل MrKaram.apk وثبّته على هاتف أندرويد" --latest
